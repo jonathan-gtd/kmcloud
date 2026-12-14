@@ -14,10 +14,10 @@ Le DNS de la caméra doit renvoyer *.dvr163.com vers ce serveur (réécriture Ad
 client). Commande de réveil : HTTP POST http://<contrôle>/reveil/<id> (id = chiffres de l'eseeid),
 GET /etat pour la liste des puces connectées.
 
-Page web de réglage (--port-web) : construite depuis les annonces de découverte HA de la caméra
-(mêmes entités que dans Home Assistant), états lus et commandes publiées sur MQTT, donc toujours
-synchronisée avec HA ; direct relayé depuis go2rtc (--go2rtc) sur /go2rtc/.
-La vidéo ne passe plus par ici : la caméra pousse elle-même son flux vers go2rtc (Frigate).
+Avec MQTT : bouton Réveiller et état de la liaison dans Home Assistant, et réveil de la caméra
+endormie quand HA lui laisse une commande (<appareil>/<objet>/set, retenue, lue à son réveil).
+La vidéo et la page web de réglage ne passent pas par ici : la caméra pousse elle-même son flux vers
+go2rtc (Frigate) et sert sa page (tunnel SSH inversé vers le proxy web).
 """
 import argparse
 import asyncio
@@ -26,7 +26,6 @@ import hashlib
 import json
 import logging
 import os
-import pathlib
 import re
 import struct
 import time
@@ -42,8 +41,6 @@ log = logging.getLogger("kmcloud")
 puces = {}          # id → Puce connectée
 mqtt = None         # client MQTT (Home Assistant), facultatif
 appareils = {}      # id de la puce → identifiant d'appareil HA (--appareil 1000123456789=km01)
-etats = {}          # sujet MQTT de l'appareil (km01/…) → charge retenue (bytes) : état vu par la page web
-annonces_ha = {}    # sujet de découverte HA → configuration (dict), entités des appareils connus
 
 
 class Mqtt:
@@ -107,10 +104,7 @@ class Mqtt:
                 ack = await asyncio.wait_for(r.readexactly(4), 10)
                 if ack[3] != 0:
                     raise ConnectionError(f"CONNACK {ack[3]}")
-                filtres = (
-                    ["kmcloud/+/reveil", "kmcloud/+/liaison", "kmcloud/+/etat", "homeassistant/#"]
-                    + [f"{nom}/#" for nom in appareils.values()]
-                )
+                filtres = ["kmcloud/+/reveil"] + [f"{nom}/+/set" for nom in appareils.values()]
                 self.w.write(self._paquet(0x82, struct.pack(">H", 1)
                                           + b"".join(self._chaine(f) + b"\0" for f in filtres)))
                 self.annonces.clear()
@@ -126,25 +120,6 @@ class Mqtt:
                 self.w.close()
             self.w = None
             await asyncio.sleep(15)
-
-    @staticmethod
-    def _annonce(sujet, charge):
-        """Découverte HA : garde les entités des appareils de --appareil (la page web les affiche)."""
-        if not charge:
-            annonces_ha.pop(sujet, None)
-            return
-        try:
-            c = json.loads(charge)
-        except ValueError:
-            return
-        dev = c.get("device") or c.get("dev") or {}
-        ids = dev.get("identifiers") or dev.get("ids") or []
-        if isinstance(ids, str):
-            ids = [ids]
-        if any(i in appareils.values() for i in ids):
-            c["_composant"] = sujet.split("/")[1]
-            c["_appareil"] = next(i for i in ids if i in appareils.values())
-            annonces_ha[sujet] = c
 
     async def _pinguer(self):
         while self.w:
@@ -167,16 +142,8 @@ class Mqtt:
                 lg = struct.unpack(">H", corps[:2])[0]
                 sujet = corps[2:2 + lg].decode(errors="replace")
                 charge = corps[2 + lg + ((t >> 1) & 3 and 2):]
-                if sujet.startswith("homeassistant/"):
-                    self._annonce(sujet, charge)
-                    continue
-                if sujet.split("/")[0] in appareils.values() or sujet.endswith(("/liaison", "/etat")):
-                    if charge:
-                        etats[sujet] = charge
-                    else:
-                        etats.pop(sujet, None)
                 if sujet.endswith("/set") and not sujet.startswith("kmcloud/"):
-                    # commande de HA (ou de la page web) pour la caméra (lumière…) : la réveiller si elle dort, elle lira
+                    # commande de HA pour la caméra (lumière…) : la réveiller si elle dort, elle lira
                     # la commande retenue à son réveil ; une commande effacée (vide) ne réveille pas
                     nom = sujet.split("/")[0]
                     ident = next((i for i, n in appareils.items() if n == nom), "")
@@ -362,108 +329,6 @@ async def sur_http(r, w, cfg):
         w.close()
 
 
-async def tuyau(r, w):
-    try:
-        while data := await r.read(8192):
-            w.write(data)
-            await w.drain()
-    except ConnectionError:
-        pass
-    finally:
-        w.close()
-
-
-# ------------------------------------------------------------------------------- page web
-
-WEB = pathlib.Path(__file__).with_name("web")
-
-
-def appareils_json():
-    """Entités (annonces HA) et états retenus de chaque appareil, pour la page web."""
-    out = []
-    for ident, nom in appareils.items():
-        ents = [{k: v for k, v in c.items() if k not in ("device", "dev")}
-                for c in annonces_ha.values() if c.get("_appareil") == nom]
-        textes = {}
-        for sujet, charge in etats.items():
-            if sujet.startswith((f"{nom}/", f"kmcloud/{ident}/")):
-                try:
-                    textes[sujet] = charge.decode()
-                except UnicodeDecodeError:
-                    textes[sujet] = None                          # binaire (photo)
-        p = puces.get(ident)
-        out.append({"nom": nom, "id": ident, "liaison": bool(p), "etat": getattr(p, "etat", None),
-                    "entites": ents, "etats": textes})
-    return out
-
-
-def sujets_autorises(nom):
-    ident = next((i for i, n in appareils.items() if n == nom), "")
-    return {c.get("command_topic") for c in annonces_ha.values() if c.get("_appareil") == nom} | {f"kmcloud/{ident}/reveil"}
-
-
-async def relais_go2rtc(r, w, methode, chemin, h, corps, cfg):
-    """/go2rtc/… → go2rtc (HTTP et WebSocket du direct), tel quel."""
-    hote, _, port = cfg.go2rtc.partition(":")
-    try:
-        r2, w2 = await asyncio.open_connection(hote, int(port or 1984))
-    except OSError:
-        http_rep(w, "502 Bad Gateway", b"go2rtc injoignable", "text/plain")
-        await w.drain()
-        w.close()
-        return
-    # hors WebSocket : une connexion par requête, sinon le navigateur enverrait ses requêtes suivantes
-    # (garder la connexion ouverte) à go2rtc par ce même tuyau
-    if h.get("upgrade", "").lower() != "websocket":
-        h = {**h, "connection": "close"}
-    tete = f"{methode} {chemin[len('/go2rtc'):] or '/'} HTTP/1.1\r\n" + "".join(
-        f"{k}: {cfg.go2rtc if k == 'host' else v}\r\n" for k, v in h.items()) + "\r\n"
-    w2.write(tete.encode() + corps)
-    await w2.drain()
-    await asyncio.gather(tuyau(r, w2), tuyau(r2, w))
-
-
-async def sur_web(r, w, cfg):
-    """Page web de réglage et son API (derrière Traefik et Authelia)."""
-    try:
-        methode, chemin, h, corps = await http_lire(r)
-        chemin_seul = chemin.split("?", 1)[0]
-        if chemin_seul.startswith("/go2rtc/"):
-            await relais_go2rtc(r, w, methode, chemin, h, corps, cfg)
-            return
-        if chemin_seul in ("/", "/index.html"):
-            http_rep(w, "200 OK", (WEB / "index.html").read_bytes(), "text/html; charset=utf-8")
-        elif chemin_seul == "/api/appareils":
-            http_rep(w, "200 OK", json.dumps(appareils_json(), ensure_ascii=False).encode())
-        elif chemin_seul.startswith("/api/photo/"):
-            photo = etats.get(f"{chemin_seul.split('/')[3]}/photo")
-            if photo:
-                http_rep(w, "200 OK", photo, "image/jpeg")
-            else:
-                http_rep(w, "404 Not Found", b"", "image/jpeg")
-        elif methode == "POST" and chemin_seul == "/api/publier":
-            d = json.loads(corps or b"{}")
-            sujet, charge, nom = str(d.get("sujet", "")), str(d.get("charge", "")), sujet_nom(d)
-            if not mqtt or sujet not in sujets_autorises(nom):
-                http_rep(w, "403 Forbidden", b'{"erreur":"sujet non autorise"}')
-            else:
-                mqtt.publier(sujet, charge, retenu=not sujet.endswith("/reveil"))
-                await mqtt.w.drain()
-                http_rep(w, "200 OK", b'{"publie":true}')
-        else:
-            http_rep(w, "404 Not Found", b"")
-        await w.drain()
-    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError):
-        pass
-    finally:
-        w.close()
-
-
-def sujet_nom(d):
-    """Appareil visé par une publication de la page : celui donné, sinon le premier niveau du sujet."""
-    return str(d.get("appareil") or str(d.get("sujet", "")).split("/")[0])
-
-
 async def main():
     a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     a.add_argument("--ip", required=True, help="adresse de ce serveur, donnée à la puce")
@@ -475,8 +340,6 @@ async def main():
     a.add_argument("--mqtt-id", default="kmcloud", help="identifiant du client MQTT")
     a.add_argument("--mqtt-utilisateur", default="kmcloud", help="mot de passe : variable KMCLOUD_MQTT_MDP")
     a.add_argument("--appareil", action="append", default=[], help="id_puce=appareil_HA, ex. 1000123456789=km01")
-    a.add_argument("--port-web", type=int, default=8081, help="page web de réglage (0 : aucune)")
-    a.add_argument("--go2rtc", default="", help="hôte:port de go2rtc pour le direct de la page web (vide : aucun)")
     a.add_argument("-v", action="store_true")
     cfg = a.parse_args()
     logging.basicConfig(level=logging.DEBUG if cfg.v else logging.INFO, format="%(asctime)s %(message)s")
@@ -488,11 +351,7 @@ async def main():
     s1 = await asyncio.start_server(lambda r, w: sur_http(r, w, cfg), "0.0.0.0", cfg.port_http)
     s2 = await asyncio.start_server(sur_ws, "0.0.0.0", cfg.port_ws)
     log.info("annuaire et contrôle sur :%d, maintien sur :%d", cfg.port_http, cfg.port_ws)
-    serveurs = [s1, s2]
-    if cfg.port_web:
-        serveurs.append(await asyncio.start_server(lambda r, w: sur_web(r, w, cfg), "0.0.0.0", cfg.port_web))
-        log.info("page web sur :%d", cfg.port_web)
-    await asyncio.gather(*(s.serve_forever() for s in serveurs))
+    await asyncio.gather(s1.serve_forever(), s2.serve_forever())
 
 
 if __name__ == "__main__":

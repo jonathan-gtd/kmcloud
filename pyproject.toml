@@ -1,0 +1,12 @@
+# Réglages des contrôles du code, lancés par pre-commit (.pre-commit-config.yaml) :
+# à chaque commit, et en première étape de la publication.
+
+[tool.ruff.lint]
+# F : imports et variables inutilisés, noms inconnus ; ARG : arguments inutilisés ;
+# ERA : code mis en commentaire ; RUF100 : noqa devenus inutiles ; E9 : erreurs de syntaxe ;
+# B, PIE, BLE : pièges courants.
+select = ["F", "E9", "B", "ARG", "ERA", "PIE", "BLE", "RUF100"]
+
+[tool.vulture]
+paths = ["kmcloud.py"]
+min_confidence = 60

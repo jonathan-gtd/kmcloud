@@ -1,0 +1,29 @@
+# Contrôles du code : à chaque commit (après `pre-commit install`) et en première étape de la
+# publication (.forgejo/workflows/publication.yml). Tout vérifier : pre-commit run --all-files
+# Réglages : pyproject.toml (ruff, vulture), .hadolint.yaml.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+  - repo: https://github.com/jendrikseipp/vulture
+    rev: v2.16
+    hooks:
+      - id: vulture
+  - repo: https://github.com/hadolint/hadolint
+    rev: v2.15.1
+    hooks:
+      - id: hadolint-docker
+        # Image à la version du rev (le hook amont lance la dernière publiée).
+        entry: ghcr.io/hadolint/hadolint:v2.15.1 hadolint
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck

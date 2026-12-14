@@ -1,0 +1,4 @@
+# hadolint (lancé par pre-commit). DL3008 : les paquets apt ne sont pas épinglés à une version,
+# la publication reconstruit sur la base Debian à jour (docker build --pull).
+ignored:
+  - DL3008
